@@ -8,20 +8,18 @@ const {
   MessageActionRow,
   MessageButton,
   MessageEmbed,
+  Modal,
+  TextInputComponent,
 } = require("discord.js");
 const client = new Client({
-  intents: [
-    Intents.FLAGS.GUILDS,
-    Intents.FLAGS.GUILD_MEMBERS,
-    Intents.FLAGS.GUILD_MESSAGES,
-  ],
+  intents: [Intents.FLAGS.GUILDS],
 });
 const fs = require("node:fs");
 const Captcha = require("@haileybot/captcha-generator");
 const fetch = require("isomorphic-fetch");
 const { createCanvas, loadImage, registerFont } = require("canvas");
 const { sendImagesCaptcha } = require("./captchas/imagesCaptcha");
-const { maxInteractionDuration } = require("./globalConfig.json");
+const { token, clientId, maxInteractionDuration } = require("./config");
 const path = require("node:path");
 
 console.log("Dir:", __dirname);
@@ -30,15 +28,8 @@ registerFont(path.join(__dirname, "fonts/PfennigBoldItalic.ttf"), {
   family: "PfennigBoldItalic",
 });
 
-let verifyCollectors = {};
 let captchaDatas = {};
-
-let token = process.env.TOKEN;
-let clientId = process.env.CLIENT_ID;
-try {
-  token = require("./config.json").token;
-  clientId = require("./config.json").clientId;
-} catch {}
+const textCaptchas = {};
 
 client.login(token);
 
@@ -181,8 +172,13 @@ const rest = new REST({ version: "9" }).setToken(token);
   }
 })();
 
-function checkBotRolePosition(role, guild) {
-  return role.position < guild.me.roles.highest.position;
+async function getBotMember(guild) {
+  return guild.members.me ?? (await guild.members.fetchMe());
+}
+
+async function checkBotRolePosition(role, guild) {
+  const me = await getBotMember(guild);
+  return role.position < me.roles.highest.position;
 }
 
 function replyError(interaction, error) {
@@ -209,7 +205,7 @@ client.on("interactionCreate", async (interaction) => {
       if (!interaction.memberPermissions.has(Permissions.FLAGS.ADMINISTRATOR))
         return;
       let missingPermissions = [];
-      const botRole = interaction.guild.me.roles.highest;
+      const botRole = (await getBotMember(interaction.guild)).roles.highest;
       const type = interaction.options.get("type")
         ? interaction.options.get("type").value
         : 1 || 1;
@@ -282,7 +278,7 @@ client.on("interactionCreate", async (interaction) => {
         ? interaction.options.get("role").role
         : null;
       if (role) {
-        if (!checkBotRolePosition(role, interaction.guild))
+        if (!(await checkBotRolePosition(role, interaction.guild)))
           return replyError(
             interaction,
             "My role need to be higher than the role you specified."
@@ -402,6 +398,38 @@ client.on("interactionCreate", async (interaction) => {
       interaction.reply({ embeds: [embed], ephemeral: true });
     }
   } else if (interaction.isButton()) {
+    if (interaction.customId.startsWith("CaptchaTextModal-")) {
+      const modalRoleId = interaction.customId.split("CaptchaTextModal-")[1];
+      const key = `${interaction.guildId}-${interaction.member.id}`;
+      const datas = textCaptchas[key];
+      if (
+        !datas ||
+        datas.roleId !== modalRoleId ||
+        datas.expiresAt < Date.now()
+      ) {
+        delete textCaptchas[key];
+        return replyError(
+          interaction,
+          "This captcha has expired. Please click on **Verify** again."
+        );
+      }
+      return interaction.showModal(
+        new Modal()
+          .setCustomId(`CaptchaTextSubmit-${modalRoleId}`)
+          .setTitle("Captcha")
+          .addComponents(
+            new MessageActionRow().addComponents(
+              new TextInputComponent()
+                .setCustomId("captcha")
+                .setLabel("Enter the letters you see in the image")
+                .setStyle("SHORT")
+                .setMinLength(1)
+                .setMaxLength(6)
+                .setRequired(true)
+            )
+          )
+      );
+    }
     const roleId = interaction.customId.split("Verify-")[1];
     const imageId = interaction.customId.split("CaptchaImages_")[1];
     const type =
@@ -409,6 +437,11 @@ client.on("interactionCreate", async (interaction) => {
     const member = interaction.member;
     if (roleId) {
       const role = member.guild.roles.cache.get(roleId);
+      if (!role)
+        return replyError(
+          interaction,
+          "The verification role no longer exists. Please contact the server administrator."
+        );
       /*fetch(`https://captcha-api.heyko.org/status`, {
         method: "POST",
         body: `{ "guildId": "${interaction.guild.id}" }`,
@@ -454,13 +487,13 @@ client.on("interactionCreate", async (interaction) => {
             }
           }
         });*/
-      if (!checkBotRolePosition(role, interaction.guild))
+      if (!(await checkBotRolePosition(role, interaction.guild)))
         return replyError(
           interaction,
           "My role must be higher than the role specified by the administrator. Please contact him/her."
         );
       let missingPermissions = [];
-      const botRole = interaction.guild.me.roles.highest;
+      const botRole = (await getBotMember(interaction.guild)).roles.highest;
       if (!botRole.permissions.has(Permissions.FLAGS.VIEW_CHANNEL))
         missingPermissions.push("View Channel");
       if (
@@ -508,52 +541,27 @@ client.on("interactionCreate", async (interaction) => {
         case 2:
           embed.setDescription(`
 					<a:Loading:991374833541718156> <@${member.id}> please enter the letters you see in the image (Captcha) to access the server.\n
+					Click on the button below to enter the code.\n
 					Expires <t:${date}:R>
 					`);
-          interaction
-            .reply({
-              embeds: [embed],
-              files: [
-                new MessageAttachment(captcha.JPEGStream, "captcha.jpeg"),
-              ],
-              ephemeral: true,
-            })
-            .then(() => {
-              const filter = (message) => message.author.id === member.id;
-              if (verifyCollectors[member.id]) {
-                verifyCollectors[member.id].stop();
-              }
-              verifyCollectors[member.id] =
-                interaction.channel.createMessageCollector({
-                  filter,
-                  time: maxInteractionDuration + 1000,
-                });
-              verifyCollectors[member.id].on("collect", (message) => {
-                if (message.content.toUpperCase() === captcha.value) {
-                  verifyCollectors[member.id].stop();
-                  interaction.channel.permissionOverwrites.delete(member.id);
-                  member.roles.add(role).catch(console.error);
-                  message.react("✅");
-                  setTimeout(() => {
-                    message.delete();
-                  }, 1000);
-                } else {
-                  message.react("❌");
-                  setTimeout(() => {
-                    message.delete();
-                  }, 1000);
-                }
-              });
-              verifyCollectors[member.id].on("end", () => {
-                delete verifyCollectors[member.id];
-              });
-              interaction.channel.permissionOverwrites.edit(member.id, {
-                SEND_MESSAGES: true,
-              });
-              setTimeout(() => {
-                interaction.channel.permissionOverwrites.delete(member.id);
-              }, maxInteractionDuration);
-            });
+          textCaptchas[`${interaction.guildId}-${member.id}`] = {
+            value: captcha.value,
+            roleId,
+            expiresAt: Date.now() + maxInteractionDuration,
+          };
+          interaction.reply({
+            embeds: [embed],
+            files: [new MessageAttachment(captcha.JPEGStream, "captcha.jpeg")],
+            components: [
+              new MessageActionRow().addComponents(
+                new MessageButton()
+                  .setCustomId(`CaptchaTextModal-${roleId}`)
+                  .setLabel("Enter the code")
+                  .setStyle("PRIMARY")
+              ),
+            ],
+            ephemeral: true,
+          });
           break;
         default:
           sendImagesCaptcha(
@@ -604,6 +612,44 @@ client.on("interactionCreate", async (interaction) => {
         );
       }
     }
+  } else if (interaction.isModalSubmit()) {
+    if (!interaction.customId.startsWith("CaptchaTextSubmit-")) return;
+    const modalRoleId = interaction.customId.split("CaptchaTextSubmit-")[1];
+    const key = `${interaction.guildId}-${interaction.member.id}`;
+    const datas = textCaptchas[key];
+    if (
+      !datas ||
+      datas.roleId !== modalRoleId ||
+      datas.expiresAt < Date.now()
+    ) {
+      delete textCaptchas[key];
+      return replyError(
+        interaction,
+        "This captcha has expired. Please click on **Verify** again."
+      );
+    }
+    const answer = interaction.fields
+      .getTextInputValue("captcha")
+      .toUpperCase();
+    if (answer !== datas.value.toUpperCase())
+      return interaction.reply({
+        content: "❌ Wrong code. Please try again.",
+        ephemeral: true,
+      });
+    delete textCaptchas[key];
+    const role = interaction.member.guild.roles.cache.get(modalRoleId);
+    if (!role)
+      return replyError(
+        interaction,
+        "The verification role no longer exists. Please contact the server administrator."
+      );
+    if (!(await checkBotRolePosition(role, interaction.guild)))
+      return replyError(
+        interaction,
+        "My role must be higher than the role specified by the administrator. Please contact him/her."
+      );
+    await interaction.member.roles.add(role).catch(console.error);
+    interaction.reply({ content: "✅ Success.", ephemeral: true });
   }
 });
 
@@ -616,5 +662,7 @@ function clearCaptchaDatas() {
     if (element.date < Date.now() - maxInteractionDuration)
       delete captchaDatas[key];
   }
+  for (const key of Object.keys(textCaptchas))
+    if (textCaptchas[key].expiresAt < Date.now()) delete textCaptchas[key];
   setTimeout(clearCaptchaDatas, 10000);
 }

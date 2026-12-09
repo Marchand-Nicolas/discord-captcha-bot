@@ -1,6 +1,6 @@
 const { MessageActionRow, MessageButton, MessageEmbed } = require("discord.js");
 const { createCanvas, loadImage } = require("canvas");
-const { maxInteractionDuration } = require("../globalConfig.json");
+const { maxInteractionDuration } = require("../config");
 const { getRandomInt } = require("../utils/int");
 const path = require("node:path");
 
